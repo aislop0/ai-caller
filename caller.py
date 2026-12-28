@@ -12,8 +12,10 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import wave
 
 import anthropic
 import numpy as np
@@ -22,14 +24,15 @@ import sounddevice as sd
 # ── 설정 ────────────────────────────────────────────────────────────
 LISTEN_DEVICE = "BlackHole 2ch"    # 상대방 목소리가 들어오는 장치
 SPEAK_DEVICE = "BlackHole 16ch"    # AI 목소리를 내보내는 장치
-WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"
+MONITOR_DEVICE = "MacBook Pro 스피커"  # AI 목소리를 내가 듣는 장치(다중 출력 장치로 두면 AI가 자기 목소리를 듣는다)
+WHISPER_MODEL = "mlx-community/whisper-small-mlx"  # 빠름(0.2초). 정확도가 아쉬우면 mlx-community/whisper-large-v3-turbo(0.7초)
 VOICE = "Yuna"                     # say -v '?' | grep ko_KR 로 다른 목소리 확인
 SPEECH_RATE = 210                  # 말하기 속도(분당 단어)
 
 CAPTURE_SR = 48000
 STT_SR = 16000
 BLOCK_SEC = 0.03
-SILENCE_END_SEC = 0.8              # 이만큼 조용하면 상대 말이 끝난 것으로 본다
+SILENCE_END_SEC = 0.4              # 이만큼 조용하면 상대 말이 끝난 것으로 본다
 MIN_SPEECH_SEC = 0.35
 MAX_SPEECH_SEC = 20
 BARGE_IN_SEC = 0.2                 # AI가 말하는 중 상대 소리가 이만큼 이어지면 끼어든 것으로 본다
@@ -60,6 +63,7 @@ class Speaker:
 
     def __init__(self, monitor):
         self.monitor = monitor
+        self.out_dev = find_device(SPEAK_DEVICE, "output")
         self.q = queue.Queue()
         self.busy = threading.Event()
         self.lock = threading.Lock()
@@ -104,6 +108,32 @@ class Speaker:
     def is_speaking(self):
         return self.busy.is_set()
 
+    def _play(self, text, gen):
+        # say -a 로 BlackHole 16ch에 바로 내보내면 3번 채널로만 나가 통화 마이크(1·2번)에 안 들린다.
+        # 그래서 파일로 만든 뒤 1·2번 채널에 직접 튼다.
+        with tempfile.NamedTemporaryFile(suffix=".wav") as f:
+            subprocess.run(["say", "-v", VOICE, "-r", str(SPEECH_RATE),
+                            "--data-format=LEI16@48000", "-o", f.name, text])
+            with wave.open(f.name) as w:
+                pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+        audio = np.repeat((pcm.astype(np.float32) / 32768)[:, None], 2, axis=1)
+        if gen != self.gen:
+            return
+        with self.lock:
+            self.procs = []
+            if self.monitor:  # 내 스피커로도 들려준다
+                self.procs = [subprocess.Popen(["say", "-v", VOICE, "-r", str(SPEECH_RATE),
+                                                "-a", MONITOR_DEVICE, text])]
+        chunk = int(CAPTURE_SR * 0.05)
+        with sd.OutputStream(device=self.out_dev, channels=2, samplerate=CAPTURE_SR,
+                             dtype="float32") as out:
+            for i in range(0, len(audio), chunk):
+                if gen != self.gen:  # 끼어들기로 끊겼다
+                    break
+                out.write(audio[i:i + chunk])
+        for p in self.procs:
+            p.wait()
+
     def _run(self):
         while True:
             gen, text = self.q.get()
@@ -111,13 +141,8 @@ class Speaker:
                 if gen != self.gen:
                     self.q.task_done()
                     continue
-                cmds = [["say", "-v", VOICE, "-r", str(SPEECH_RATE), "-a", SPEAK_DEVICE, text]]
-                if self.monitor:  # 내 스피커로도 들려준다
-                    cmds.append(["say", "-v", VOICE, "-r", str(SPEECH_RATE), text])
-                self.procs = [subprocess.Popen(c) for c in cmds]
                 self.spoken.append(text)
-            for p in self.procs:
-                p.wait()
+            self._play(text, gen)
             self.q.task_done()
             if self.q.empty() and gen == self.gen:
                 time.sleep(0.25)  # 통화 지연으로 남은 소리를 STT가 듣지 않게 잠깐 쉰다
@@ -130,7 +155,7 @@ class Speaker:
 class Listener:
     """상대방 발화 한 덩어리가 끝날 때마다 텍스트를 utterances 큐에 넣는다."""
 
-    def __init__(self, speaker, threshold, barge_in=True):
+    def __init__(self, speaker, threshold, barge_in=True, monitor=True):
         import mlx_whisper
 
         self.whisper = mlx_whisper
@@ -147,10 +172,22 @@ class Listener:
                                      blocksize=int(CAPTURE_SR * BLOCK_SEC),
                                      dtype="float32", callback=self._cb)
         self.stream.start()
+        # 통화 소리는 BlackHole 2ch로만 오므로, 상대 목소리를 내 스피커로도 틀어 준다
+        self._mon = queue.Queue() if monitor else None
+        if monitor:
+            threading.Thread(target=self._monitor, daemon=True).start()
         threading.Thread(target=self._run, daemon=True).start()
 
     def _cb(self, indata, frames, t, status):
         self._audio.put(indata[:, 0].copy())
+        if self._mon is not None:
+            self._mon.put(indata[:, 0].copy())
+
+    def _monitor(self):
+        dev = find_device(MONITOR_DEVICE, "output")
+        with sd.OutputStream(device=dev, channels=1, samplerate=CAPTURE_SR, dtype="float32") as out:
+            while True:
+                out.write(self._mon.get())
 
     def _run(self):
         buf, speaking, silence = [], False, 0.0
@@ -288,8 +325,9 @@ def start_call(number):
 
 def hang_up():
     # FaceTime을 종료하면 진행 중인 통화도 끊긴다
-    subprocess.run(["osascript", "-e", 'tell application "FaceTime" to quit'],
-                   capture_output=True)
+    for app in ("Phone", "FaceTime"):  # macOS 26부터 통화는 Phone 앱이 맡는다
+        subprocess.run(["osascript", "-e", f'tell application "{app}" to quit'],
+                       capture_output=True)
 
 
 def main():
@@ -297,7 +335,7 @@ def main():
     p.add_argument("--task", required=True, help="통화 임무(예: 이번 주 토요일 저녁 7시 2명 예약)")
     p.add_argument("--name", default="사용자", help="AI가 대신하는 사람 이름")
     p.add_argument("--call", help="걸 전화번호. 없으면 걸려 오는 전화를 받는 모드")
-    p.add_argument("--model", default="claude-opus-5-5")
+    p.add_argument("--model", default="claude-haiku-5-5")
     p.add_argument("--effort", default="low", choices=["low", "medium", "high"])
     p.add_argument("--threshold", type=float, default=0.01, help="말소리로 판단할 음량 기준")
     p.add_argument("--no-monitor", action="store_true", help="AI 목소리를 내 스피커로 듣지 않음")
@@ -307,7 +345,8 @@ def main():
 
     find_device(SPEAK_DEVICE, "output")
     speaker = Speaker(monitor=not args.no_monitor)
-    listener = Listener(speaker, args.threshold, barge_in=not args.no_barge_in)
+    listener = Listener(speaker, args.threshold, barge_in=not args.no_barge_in,
+                        monitor=not args.no_monitor)
     brain = Brain(args.model, args.name, args.task, args.effort)
     transcript = []
 
