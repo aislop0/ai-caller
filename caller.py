@@ -7,6 +7,8 @@
 
 import argparse
 import datetime as dt
+import json
+import os
 import pathlib
 import queue
 import re
@@ -19,15 +21,22 @@ import wave
 
 import anthropic
 import numpy as np
+import requests
 import sounddevice as sd
+from websockets.sync.client import connect as ws_connect
 
 # ── 설정 ────────────────────────────────────────────────────────────
 LISTEN_DEVICE = "BlackHole 2ch"    # 상대방 목소리가 들어오는 장치
 SPEAK_DEVICE = "BlackHole 16ch"    # AI 목소리를 내보내는 장치
 MONITOR_DEVICE = "MacBook Pro 스피커"  # AI 목소리를 내가 듣는 장치(다중 출력 장치로 두면 AI가 자기 목소리를 듣는다)
-WHISPER_MODEL = "mlx-community/whisper-small-mlx"  # 빠름(0.2초). 정확도가 아쉬우면 mlx-community/whisper-large-v3-turbo(0.7초)
+WHISPER_MODEL = "mlx-community/whisper-large-v3-turbo"  # 전화 음성에서 small은 많이 틀린다(0.7초 vs 0.2초)
 VOICE = "Yuna"                     # say -v '?' | grep ko_KR 로 다른 목소리 확인
 SPEECH_RATE = 210                  # 말하기 속도(분당 단어)
+# .env에 키가 있으면 아래 서비스를 쓰고, 없으면 Whisper(받아 적기)와 macOS say(목소리)로 돌아간다
+SONIOX_MODEL = "stt-rt-v6"         # 실시간 받아 적기(SONIOX_API_KEY)
+ELEVEN_MODEL = "eleven_flash_v2_5" # 목소리(ELEVENLABS_API_KEY, ELEVENLABS_VOICE_ID)
+ELEVEN_SR = 24000
+ELEVEN_VOICE = "cjVigY5qzO86Huf0OWal"  # Eric(남자, 부드러움). 무료 플랜은 기본 목소리만 API로 쓸 수 있다
 
 CAPTURE_SR = 48000
 STT_SR = 16000
@@ -64,6 +73,7 @@ class Speaker:
     def __init__(self, monitor):
         self.monitor = monitor
         self.out_dev = find_device(SPEAK_DEVICE, "output")
+        self.mon_dev = find_device(MONITOR_DEVICE, "output") if monitor else None
         self.q = queue.Queue()
         self.busy = threading.Event()
         self.lock = threading.Lock()
@@ -108,7 +118,26 @@ class Speaker:
     def is_speaking(self):
         return self.busy.is_set()
 
-    def _play(self, text, gen):
+    def _chunks(self, text):
+        """AI 목소리를 48kHz 모노 float32 조각으로 내준다."""
+        key, voice = os.environ.get("ELEVENLABS_API_KEY"), os.environ.get("ELEVENLABS_VOICE_ID", ELEVEN_VOICE)
+        if key and voice:
+            # 스트리밍으로 받으면서 바로 튼다. 24kHz로 받아 48kHz로 늘린다
+            r = requests.post(f"https://api.elevenlabs.io/v1/text-to-speech/{voice}/stream",
+                              params={"output_format": f"pcm_{ELEVEN_SR}"},
+                              headers={"xi-api-key": key},
+                              json={"text": text, "model_id": ELEVEN_MODEL, "language_code": "ko",
+                                    "apply_text_normalization": "on"},
+                              stream=True, timeout=15)
+            r.raise_for_status()
+            rest = b""
+            for data in r.iter_content(chunk_size=4800):
+                data = rest + data
+                cut = len(data) - len(data) % 2
+                rest = data[cut:]
+                pcm = np.frombuffer(data[:cut], dtype=np.int16).astype(np.float32) / 32768
+                yield np.repeat(pcm, CAPTURE_SR // ELEVEN_SR)
+            return
         # say -a 로 BlackHole 16ch에 바로 내보내면 3번 채널로만 나가 통화 마이크(1·2번)에 안 들린다.
         # 그래서 파일로 만든 뒤 1·2번 채널에 직접 튼다.
         with tempfile.NamedTemporaryFile(suffix=".wav") as f:
@@ -116,23 +145,31 @@ class Speaker:
                             "--data-format=LEI16@48000", "-o", f.name, text])
             with wave.open(f.name) as w:
                 pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
-        audio = np.repeat((pcm.astype(np.float32) / 32768)[:, None], 2, axis=1)
-        if gen != self.gen:
-            return
-        with self.lock:
-            self.procs = []
-            if self.monitor:  # 내 스피커로도 들려준다
-                self.procs = [subprocess.Popen(["say", "-v", VOICE, "-r", str(SPEECH_RATE),
-                                                "-a", MONITOR_DEVICE, text])]
-        chunk = int(CAPTURE_SR * 0.05)
-        with sd.OutputStream(device=self.out_dev, channels=2, samplerate=CAPTURE_SR,
-                             dtype="float32") as out:
-            for i in range(0, len(audio), chunk):
-                if gen != self.gen:  # 끼어들기로 끊겼다
-                    break
-                out.write(audio[i:i + chunk])
-        for p in self.procs:
-            p.wait()
+        yield pcm.astype(np.float32) / 32768
+
+    def _play(self, text, gen):
+        step = int(CAPTURE_SR * 0.05)
+        out = sd.OutputStream(device=self.out_dev, channels=2, samplerate=CAPTURE_SR, dtype="float32")
+        mon = (sd.OutputStream(device=self.mon_dev, channels=1, samplerate=CAPTURE_SR, dtype="float32")
+               if self.monitor else None)
+        out.start()
+        if mon:
+            mon.start()
+        try:
+            for audio in self._chunks(text):
+                for i in range(0, len(audio), step):
+                    if gen != self.gen:  # 끼어들기로 끊겼다
+                        return
+                    part = audio[i:i + step]
+                    out.write(np.repeat(part[:, None], 2, axis=1))
+                    if mon:
+                        mon.write(part[:, None])
+        except requests.RequestException as e:
+            log("시스템", f"목소리 생성 실패: {e}")
+        finally:
+            out.close()
+            if mon:
+                mon.close()
 
     def _run(self):
         while True:
@@ -223,6 +260,87 @@ class Listener:
                                        condition_on_previous_text=False)["text"].strip()
         if text and not any(h in text for h in HALLUCINATIONS if len(text) < 25):
             self.utterances.put(text)
+
+
+class SonioxListener(Listener):
+    """Whisper 대신 Soniox 실시간 받아 적기. 소리를 계속 흘려보내 말하는 동안 받아 적게 하고,
+    말이 끝났다고 판단하면(침묵 SILENCE_END_SEC) finalize를 보내 바로 확정본을 받는다.
+    끼어들기와 말 끝 판단은 Listener와 같은 음량 기준을 쓴다."""
+
+    def __init__(self, speaker, threshold, barge_in=True, monitor=True):
+        self.speaker, self.threshold, self.barge_in = speaker, threshold, barge_in
+        self.utterances = queue.Queue()
+        self._audio = queue.Queue()
+        self._tokens = []          # (start_ms, text) 확정된 토큰
+        self._utt_start = 0        # 이번 발화가 시작된 시점(ms). 이전 토큰(에코 등)은 버린다
+        self._sent_ms = 0.0
+        self.ws = ws_connect("wss://stt-rt.soniox.com/transcribe-websocket",
+                             additional_headers={"Authorization": f"Bearer {os.environ['SONIOX_API_KEY']}"})
+        self.ws.send(json.dumps({"model": SONIOX_MODEL, "audio_format": "pcm_s16le",
+                                 "sample_rate": STT_SR, "num_channels": 1,
+                                 "language_hints": ["ko"]}))
+        log("시스템", "Soniox 실시간 받아 적기 연결됨")
+        threading.Thread(target=self._recv, daemon=True).start()
+        dev = find_device(LISTEN_DEVICE, "input")
+        self.stream = sd.InputStream(device=dev, channels=1, samplerate=CAPTURE_SR,
+                                     blocksize=int(CAPTURE_SR * BLOCK_SEC),
+                                     dtype="float32", callback=self._cb)
+        self.stream.start()
+        self._mon = queue.Queue() if monitor else None
+        if monitor:
+            threading.Thread(target=self._monitor, daemon=True).start()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _recv(self):
+        for msg in self.ws:
+            if isinstance(msg, bytes):
+                continue
+            res = json.loads(msg)
+            if res.get("error_code"):
+                log("시스템", f"Soniox 오류: {res.get('error_message')}")
+                return
+            for t in res.get("tokens", []):
+                if not t.get("is_final"):
+                    continue
+                if t["text"] in ("<fin>", "<end>"):
+                    text = "".join(x for st, x in self._tokens if st >= self._utt_start).strip()
+                    self._tokens = []
+                    if text:
+                        self.utterances.put(text)
+                else:
+                    self._tokens.append((t.get("start_ms", 0), t["text"]))
+
+    def _run(self):
+        speaking, silence, dur, barge = False, 0.0, 0.0, 0
+        while True:
+            block = self._audio.get()
+            n = len(block) // 3 * 3
+            pcm = (block[:n].reshape(-1, 3).mean(axis=1) * 32767).clip(-32768, 32767).astype(np.int16)
+            self.ws.send(pcm.tobytes())
+            now = self._sent_ms
+            self._sent_ms += len(pcm) / STT_SR * 1000
+            loud = float(np.sqrt(np.mean(block ** 2))) > self.threshold
+            if self.speaker.is_speaking:
+                barge = barge + 1 if (loud and self.barge_in) else 0
+                if barge * BLOCK_SEC < BARGE_IN_SEC:
+                    speaking, silence, dur = False, 0.0, 0.0
+                    continue
+                self.speaker.interrupt()
+                log("시스템", "상대가 끼어들어 AI 말을 멈춘다")
+                self._utt_start = now - BARGE_IN_SEC * 1000 - 100
+                speaking, silence, dur, barge = True, 0.0, BARGE_IN_SEC, 0
+            if loud:
+                if not speaking:
+                    self._utt_start = now - 300
+                speaking, silence = True, 0.0
+            elif speaking:
+                silence += BLOCK_SEC
+            if speaking:
+                dur += BLOCK_SEC
+            if speaking and (silence >= SILENCE_END_SEC or dur >= MAX_SPEECH_SEC):
+                if dur - silence >= MIN_SPEECH_SEC:
+                    self.ws.send(json.dumps({"type": "finalize"}))
+                speaking, silence, dur = False, 0.0, 0.0
 
 
 # ── 대화(Claude) ────────────────────────────────────────────────────
@@ -330,7 +448,18 @@ def hang_up():
                        capture_output=True)
 
 
+def load_env():
+    """같은 폴더의 .env를 읽어 환경변수로 넣는다(이미 있는 값은 그대로)."""
+    env = pathlib.Path(__file__).parent / ".env"
+    if env.exists():
+        for line in env.read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
 def main():
+    load_env()
     p = argparse.ArgumentParser(description="AI 전화 비서")
     p.add_argument("--task", required=True, help="통화 임무(예: 이번 주 토요일 저녁 7시 2명 예약)")
     p.add_argument("--name", default="사용자", help="AI가 대신하는 사람 이름")
@@ -345,8 +474,9 @@ def main():
 
     find_device(SPEAK_DEVICE, "output")
     speaker = Speaker(monitor=not args.no_monitor)
-    listener = Listener(speaker, args.threshold, barge_in=not args.no_barge_in,
-                        monitor=not args.no_monitor)
+    listener_cls = SonioxListener if os.environ.get("SONIOX_API_KEY") else Listener
+    listener = listener_cls(speaker, args.threshold, barge_in=not args.no_barge_in,
+                            monitor=not args.no_monitor)
     brain = Brain(args.model, args.name, args.task, args.effort)
     transcript = []
 

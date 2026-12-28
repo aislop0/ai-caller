@@ -38,15 +38,19 @@ Mac의 "iPhone에서 통화"로 **내 번호로** 전화를 걸고, Claude가 �
    - 다중 출력 장치로 두면 AI가 상대 목소리를 듣지 못한다. 상대 목소리는 프로그램이 내 스피커로 대신 틀어 준다
    - 통화 중에 바꾸면 그 통화에는 적용되지 않는다. 걸기 전에 바꾼다
 
-4. **API 키**: `.env`에 넣는다 (깃에 올라가지 않는다)
+4. **API 키**: `.env`에 넣는다 (깃에 올라가지 않는다). 실행하면 자동으로 읽는다
    ```bash
-   echo 'ANTHROPIC_API_KEY=sk-ant-...' > .env
+   ANTHROPIC_API_KEY=sk-ant-...      # 필수
+   ELEVENLABS_API_KEY=sk_...         # 있으면 사람 같은 목소리(ElevenLabs), 없으면 macOS Yuna
+   ELEVENLABS_VOICE_ID=...           # 선택. 기본은 Eric
+   SONIOX_API_KEY=...                # 있으면 실시간 받아 적기(Soniox), 없으면 Whisper
    ```
+   - ElevenLabs 무료 플랜은 기본 목소리(영어 목소리가 한국어를 읽는다)만 API로 쓸 수 있다. 한국어 전용 목소리는 유료 플랜이 필요하다
+   - Soniox는 카드 등록이나 충전을 해야 동작한다
 
 ## 사용법
 
 ```bash
-set -a && . ./.env && set +a
 uv run caller.py --call 02-123-4567 --task "오늘 영업시간과 주차 가능 여부를 묻는다."
 ```
 
@@ -71,12 +75,13 @@ uv run caller.py --call 02-123-4567 --task "오늘 영업시간과 주차 가능
 - **응답 속도**: 상대 말이 끝나고 약 1.5~2초 뒤 AI가 말을 시작한다. 0.4초 침묵으로 말이 끝났다고 보고, Whisper small(약 0.2초)로 받아 적고, Haiku 5.5가 첫 문장을 약 0.8초에 낸다
 - **받아 적기 정확도**: Whisper small은 빠른 대신 가끔 틀린다. 아쉬우면 `caller.py`의 `WHISPER_MODEL`을 `whisper-large-v3-turbo`로 바꾼다 (약 0.5초 느려진다)
 - **프롬프트 캐싱**: 이전 대화를 캐시에서 읽어 입력 비용을 80% 넘게 줄인다
-- **비용**: Haiku 5.5 기준 통화 한 번에 1센트 미만. Opus 5.5는 약 0.04달러 (55원)
+- **비용** (1분 기준): Whisper + Haiku 5.5 + Yuna 약 0.3원, ElevenLabs 목소리를 쓰면 약 15~18원, Soniox까지 쓰면 약 20원. Opus 5.5는 약 30원
 
 ## 알아둘 점
 
 - 한 번에 한 통만 걸 수 있다. 아이폰 회선이 하나라서다
-- 목소리는 macOS 기본 음성(Yuna)이라 기계음 느낌이 난다
+- ElevenLabs 키가 없으면 macOS 기본 음성(Yuna)이라 기계음 느낌이 난다
+- Soniox 연동은 아직 실제 통화로 시험하지 않았다
 - AI는 첫 마디에서 AI 비서라고 밝힌다. 결제, 계좌, 인증번호는 말하지 않는다
 - 실제 통화를 끝까지 해 봤다 (Opus 5.5, Whisper turbo 설정)
 - macOS `say`로 BlackHole 16ch에 바로 내보내면 3번 채널로만 나가 상대에게 들리지 않는다. 그래서 음성을 파일로 만든 뒤 1·2번 채널에 직접 튼다
